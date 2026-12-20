@@ -102,6 +102,39 @@ class DiscordCardsCoreTests(unittest.TestCase):
         self.assertEqual(len(cards), 2)
         self.assertEqual(cards[1]["components"][-1]["content"], "-# <:sns_berriz:1> · <t:1775044800:s>")
 
+    def test_split_messages_reply_to_first_message(self) -> None:
+        post = SocialPost(
+            post_link="https://berriz.in/en/ive/board/1/post/99/",
+            author=PostAuthor(name="유진", url=""),
+            text="hi",
+            images=[],
+            videos=[f"https://cdn.berriz.in/v{i}.mp4" for i in range(2)],
+            created_at=datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc),
+        )
+        first_resp = Mock()
+        first_resp.json.return_value = {"id": "123456789012345678"}
+        second_resp = Mock()
+        second_resp.json.return_value = {"id": "123456789012345679"}
+        sent = Mock(side_effect=[first_resp, second_resp])
+
+        def fake_dl(url, file, limit):
+            file.write(b"x" * (5 * 1024 * 1024))
+            return True
+
+        discord_cards.send_social_post(
+            "123",
+            post,
+            platform=SocialPlatform.BERRIZ,
+            post_message=sent,
+            download=fake_dl,
+        )
+        self.assertEqual(sent.call_count, 2)
+        self.assertNotIn("message_reference", sent.call_args_list[0].kwargs)
+        self.assertEqual(
+            sent.call_args_list[1].kwargs["message_reference"],
+            {"message_id": "123456789012345678", "fail_if_not_exists": False},
+        )
+
     def test_artist_document_id_and_media_helpers(self) -> None:
         self.assertEqual(artist_document_id("A/B\x00"), "A_B")
         self.assertEqual(artist_document_id("__reserved__"), "artist")

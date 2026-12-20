@@ -499,19 +499,33 @@ def _send_card_post(
     total_bytes = 0
     first_card = True
     component_count = 0
+    first_message_id: str | None = None
 
     def send_message() -> None:
-        nonlocal cards, files, total_bytes, component_count
+        nonlocal cards, files, total_bytes, component_count, first_message_id
         if not cards:
             return
         kwargs: dict[str, Any] = {'files': files} if files else {}
-        post_message(
+        if first_message_id is not None:
+            kwargs['message_reference'] = {
+                'message_id': first_message_id,
+                'fail_if_not_exists': False,
+            }
+        response = post_message(
             channel_id=channel,
             flags=COMPONENTS_V2_FLAG,
             components=cards,
             allowed_mentions={'parse': []},
             **kwargs,
         )
+        if first_message_id is None and response is not None and hasattr(response, 'json'):
+            try:
+                data = response.json()
+                msg_id = data.get('id') if isinstance(data, dict) else None
+                if isinstance(msg_id, str) and SNOWFLAKE_PATTERN.fullmatch(msg_id):
+                    first_message_id = msg_id
+            except (ValueError, TypeError, AttributeError):
+                pass
         for file in files:
             file.close()
         cards, files, total_bytes, component_count = [], [], 0, 0
