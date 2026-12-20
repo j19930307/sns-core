@@ -174,3 +174,10 @@ def download_video(api, data, file, limit=MAX_BYTES):
         if download_url(url, file, limit):
             return True
     return False
+
+
+def artist_document_id(name: str) -> str:
+    """Normalize an artist name into a safe Firestore document ID."""
+    cleaned = ''.join(c for c in name.replace('/', '_') if ord(c) >= 32 and ord(c) != 127)
+    cleaned = cleaned.encode('utf-8')[:1500].decode('utf-8', errors='ignore')
+    return 'artist' if cleaned in ('', '.', '..') or re.fullmatch(r'__.*__', cleaned) else cleaned
