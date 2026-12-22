@@ -11,6 +11,213 @@ from sns_core.utils import media
 
 
 class DiscordCardsCoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        if self._testMethodName in ('test_send_social_post_batches_media', 'test_split_messages_reply_to_first_message'):
+            lookup = patch.object(discord_cards, '_channel_upload_limit', return_value=20 * 1024 * 1024)
+            lookup.start()
+            self.addCleanup(lookup.stop)
+
+    def test_failed_lookup_large_video_is_retriable(self) -> None:
+        import requests
+        sent = Mock()
+        def download(item, file, limit):
+            return False if limit < 21 * 1024 * 1024 else True
+        with patch.dict('os.environ', {'BOT_TOKEN': 'test'}), \
+             patch.object(discord_cards.requests, 'get', side_effect=requests.Timeout('secret signed-url')):
+            with self.assertRaisesRegex(RuntimeError, 'upload limit') as error:
+                discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                             media=[('video', 'https://example.test/v?secret')],
+                                             post_message=sent, download=download)
+        sent.assert_not_called()
+        self.assertNotIn('secret', str(error.exception))
+
+    def test_failed_lookup_still_notices_confirmed_unavailable(self) -> None:
+        import requests
+        sent = Mock()
+        def unavailable(item, file, limit):
+            raise discord_cards.VideoUnavailable('unavailable')
+        with patch.dict('os.environ', {'BOT_TOKEN': 'test'}), \
+             patch.object(discord_cards.requests, 'get', side_effect=requests.Timeout('secret')):
+            discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                         media=[('video', 'a')], post_message=sent, download=unavailable)
+        self.assertIn('Video unavailable', str(sent.call_args.kwargs['components']))
+
+    def test_failed_lookup_with_real_http_downloader_detects_oversize(self) -> None:
+        import requests
+        response = Mock(status_code=200, headers={'Content-Length': str(21 * 1024 * 1024)})
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        def download(item, file, limit):
+            return media.download_http_video(item, file, limit, http_get=Mock(return_value=response))
+        sent = Mock()
+        with patch.dict('os.environ', {'BOT_TOKEN': 'test'}), \
+             patch.object(discord_cards.requests, 'get', side_effect=requests.Timeout('secret')):
+            with self.assertRaisesRegex(RuntimeError, 'upload limit'):
+                discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                             media=[('video', 'https://cdn.example/v.mp4?token=secret')],
+                                             post_message=sent, download=download)
+        sent.assert_not_called()
+
+    def test_verified_default_oversize_is_a_notice(self) -> None:
+        sent = Mock()
+        with patch.object(discord_cards, '_channel_upload_limit', return_value=20 * 1024 * 1024):
+            discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                         media=[('video', 'a')], post_message=sent,
+                                         download=lambda item, file, limit: False)
+        self.assertIn('Video unavailable', str(sent.call_args.kwargs['components']))
+
+    def test_failed_lookup_small_file_still_delivers(self) -> None:
+        sent = Mock()
+        def download(item, file, limit):
+            file.write(b'video')
+            return True
+        with patch.object(discord_cards, '_channel_upload_limit', return_value=None) as lookup:
+            discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                         media=[('video', 'a'), ('video', 'b')],
+                                         post_message=sent, download=download)
+        lookup.assert_called_once_with('123')
+        self.assertEqual(len(sent.call_args.kwargs['files']), 2)
+
+    def test_guild_limit_allows_nine_mib_video(self) -> None:
+        sent = Mock()
+        limits = []
+        def download(item, file, limit):
+            limits.append(limit)
+            file.write(b'x' * (9 * 1024 * 1024))
+            return True
+        with patch.dict('os.environ', {'BOT_TOKEN': 'test'}), patch.object(discord_cards.requests, 'get') as get:
+            get.side_effect = [Mock(json=Mock(return_value={'guild_id': '456'})),
+                               Mock(json=Mock(return_value={'premium_tier': 0}))]
+            discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                         media=[('video', 'https://example.test/v.mp4')],
+                                         post_message=sent, download=download)
+        self.assertEqual(limits, [20 * 1024 * 1024])
+        self.assertEqual(len(sent.call_args.kwargs.get('files', [])), 1)
+
+    def test_lookup_tiers_and_credentials(self) -> None:
+        for tier, expected in [(0, 20), (1, 20), (2, 24.5), (3, 24.5)]:
+            with self.subTest(tier=tier), patch.dict('os.environ', {'BOT_TOKEN': 'secret'}), \
+                 patch.object(discord_cards.requests, 'get') as get:
+                get.side_effect = [Mock(json=Mock(return_value={'guild_id': '456'})),
+                                   Mock(json=Mock(return_value={'premium_tier': tier}))]
+                result = discord_cards._channel_upload_limit('123')
+                self.assertEqual(result, int(expected * 1024 * 1024))
+                self.assertEqual([call.args[0] for call in get.call_args_list],
+                                 [f'{discord_cards.DISCORD_API_BASE}/channels/123',
+                                  f'{discord_cards.DISCORD_API_BASE}/guilds/456'])
+                self.assertTrue(all(c.kwargs['headers'] == {'Authorization': 'Bot secret'} for c in get.call_args_list))
+
+    def test_lookup_failures_use_default_without_logging_secret(self) -> None:
+        import requests
+        for failure in [requests.Timeout('secret signed-url'), requests.HTTPError('secret signed-url'),
+                        ValueError('secret signed-url')]:
+            with self.subTest(failure=type(failure).__name__), patch.dict('os.environ', {'BOT_TOKEN': 'secret'}), \
+                 patch.object(discord_cards.requests, 'get', side_effect=failure), self.assertLogs(level='WARNING') as logs:
+                self.assertIsNone(discord_cards._channel_upload_limit('123'))
+                self.assertNotIn('secret', str(logs.output))
+                self.assertNotIn('signed-url', str(logs.output))
+
+    def test_request_budget_splits_in_source_order(self) -> None:
+        sent = []
+        def download(item, file, limit):
+            self.assertEqual(limit, 24 * 1024 * 1024 + 512 * 1024)
+            file.write(item.encode() * (13 * 1024 * 1024))
+            return True
+        def send(**payload):
+            sent.append([f.read(1) for f in payload.get('files', [])])
+        with patch.object(discord_cards, '_channel_upload_limit', return_value=24 * 1024 * 1024 + 512 * 1024):
+            discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                         media=[('video', 'a'), ('video', 'b')],
+                                         post_message=send, download=download)
+        self.assertEqual(sent, [[b'a'], [b'b']])
+
+    def test_send_failure_propagates_without_retry(self) -> None:
+        sent = Mock(side_effect=RuntimeError('413'))
+        def download(item, file, limit):
+            file.write(b'video')
+            return True
+        with patch.object(discord_cards, '_channel_upload_limit', return_value=20 * 1024 * 1024):
+            with self.assertRaisesRegex(RuntimeError, '413'):
+                discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                             media=[('video', 'a')], post_message=sent, download=download)
+        self.assertEqual(sent.call_count, 1)
+
+    def test_no_lookup_if_video_downloader_is_disabled(self) -> None:
+        with patch.object(discord_cards, '_channel_upload_limit') as lookup:
+            discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                         media=[('video', 'a')], post_message=Mock(), download=None)
+        lookup.assert_not_called()
+
+    def test_fallback_catches_bad_guild_responses(self) -> None:
+        cases = [({'guild_id': None}, None), ({'guild_id': 'invalid/path'}, None),
+                 ({'guild_id': '456'}, {'premium_tier': 9}),
+                 ({'guild_id': '456'}, {'premium_tier': True})]
+        for channel, guild in cases:
+            with self.subTest(channel=channel, guild=guild), \
+                 patch.dict('os.environ', {'BOT_TOKEN': 'secret'}), \
+                 patch.object(discord_cards.requests, 'get') as get:
+                get.side_effect = [Mock(json=Mock(return_value=channel)), Mock(json=Mock(return_value=guild))]
+                self.assertIsNone(discord_cards._channel_upload_limit('123'))
+
+    def test_per_file_limit_is_not_the_aggregate_limit(self) -> None:
+        sent = []
+        def download(item, file, limit):
+            file.write(b'x' * (11 * 1024 * 1024))
+            return True
+        def send(**payload):
+            sent.append(len(payload.get('files', [])))
+        with patch.object(discord_cards, '_channel_upload_limit', return_value=20 * 1024 * 1024):
+            discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                         media=[('video', 'a'), ('video', 'b')],
+                                         post_message=send, download=download)
+        self.assertEqual(sent, [2])
+
+    def test_oversized_file_produces_notice_in_order(self) -> None:
+        sent = Mock()
+        def download(item, file, limit):
+            file.write(b'x' * (20 * 1024 * 1024 + 1))
+            return True
+        with patch.object(discord_cards, '_channel_upload_limit', return_value=20 * 1024 * 1024):
+            discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                         media=[('image', 'https://example.test/one.jpg'), ('video', 'a'),
+                                                ('image', 'https://example.test/two.jpg')],
+                                         post_message=sent, download=download)
+        payload = sent.call_args.kwargs
+        self.assertNotIn('files', payload)
+        components = str(payload['components'])
+        self.assertLess(components.index('one.jpg'), components.index('Video unavailable'))
+        self.assertLess(components.index('Video unavailable'), components.index('two.jpg'))
+
+    def test_failed_http_responses_and_malformed_json_fall_back(self) -> None:
+        import requests
+        denied = Mock()
+        denied.raise_for_status.side_effect = requests.HTTPError('403 secret')
+        malformed = Mock()
+        malformed.json.side_effect = ValueError('invalid secret')
+        channel = Mock(json=Mock(return_value={'guild_id': '456'}))
+        for responses in ([denied], [malformed], [channel, denied], [channel, malformed]):
+            with self.subTest(responses=responses), patch.dict('os.environ', {'BOT_TOKEN': 'secret'}), \
+                 patch.object(discord_cards.requests, 'get', side_effect=responses), self.assertLogs(level='WARNING') as logs:
+                self.assertIsNone(discord_cards._channel_upload_limit('123'))
+                self.assertNotIn('secret', str(logs.output))
+
+    def test_real_transport_413_propagates_without_retry(self) -> None:
+        import requests
+        response = Mock()
+        response.raise_for_status.side_effect = requests.HTTPError('413')
+        http = Mock(return_value=response)
+        def download(item, file, limit):
+            file.write(b'video')
+            return True
+        def send(**kwargs):
+            return discord_cards.post_components(http_post=http, **kwargs)
+        with patch.dict('os.environ', {'BOT_TOKEN': 'test'}), \
+             patch.object(discord_cards, '_channel_upload_limit', return_value=20 * 1024 * 1024):
+            with self.assertRaises(requests.HTTPError):
+                discord_cards.send_card_post('123', platform='cosmo', author_name='artist',
+                                             media=[('video', 'a')], post_message=send, download=download)
+        self.assertEqual(http.call_count, 1)
+
     def test_platform_registry_and_domain_resolution(self) -> None:
         cases = [
             ("x.com", "X", "sns_x"),
@@ -118,7 +325,7 @@ class DiscordCardsCoreTests(unittest.TestCase):
         sent = Mock(side_effect=[first_resp, second_resp])
 
         def fake_dl(url, file, limit):
-            file.write(b"x" * (5 * 1024 * 1024))
+            file.write(b"x" * (13 * 1024 * 1024))
             return True
 
         discord_cards.send_social_post(

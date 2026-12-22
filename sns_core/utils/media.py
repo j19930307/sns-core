@@ -15,6 +15,10 @@ VIDEO_DOWNLOAD_TIMEOUT = (10, 30)
 MAX_VIDEO_URL_LENGTH = 1500
 
 
+class VideoTooLarge(Exception):
+    """The downloader verified that the video exceeds its byte limit."""
+
+
 def _is_safe_https_url(value: str) -> bool:
     if (
         not isinstance(value, str)
@@ -53,6 +57,8 @@ def download_http_video(
     file: BinaryIO,
     limit: int = MAX_BYTES,
     http_get: Callable[..., requests.Response] | None = None,
+    *,
+    report_oversize: bool = False,
 ) -> bool:
     if not _is_safe_https_url(url):
         raise VideoUnavailable('Untrusted video URL')
@@ -69,6 +75,8 @@ def download_http_video(
             if length is not None:
                 try:
                     if int(length) > limit:
+                        if report_oversize:
+                            raise VideoTooLarge()
                         return False
                 except ValueError:
                     pass
@@ -78,6 +86,8 @@ def download_http_video(
                     continue
                 total += len(chunk)
                 if total > limit:
+                    if report_oversize:
+                        raise VideoTooLarge()
                     return False
                 file.write(chunk)
             if total == 0:

@@ -17,6 +17,7 @@ import requests
 
 from sns_core.clients.weverse import MAX_BYTES, VideoUnavailable
 from sns_core.utils.media import (
+    VideoTooLarge,
     download_http_video,
     download_m3u8_video,
     download_media_video,
@@ -33,11 +34,38 @@ MAX_AUTHOR_NAME_LENGTH = 100
 MAX_UNIX_TIMESTAMP = 253402300799
 HTTP_TIMEOUT_SECONDS = 60
 EMOJI_LOOKUP_TIMEOUT_SECONDS = 5
+DEFAULT_ATTACHMENT_LIMIT = 20 * 1024 * 1024
+# Discord documents a 25 MiB create-message request limit, including multipart.
+MESSAGE_UPLOAD_BUDGET = 25 * 1024 * 1024 - 512 * 1024
 VIDEO_UNAVAILABLE_TEMPLATE = 'Video unavailable or exceeds upload limit; view it on {source_name}.'
 CUSTOM_EMOJI_PATTERN = re.compile(r'(<a?:[A-Za-z0-9_]{2,32}:[0-9]{1,20}>)')
 SNOWFLAKE_PATTERN = re.compile(r'[0-9]{1,20}')
 LINKABLE_TEXT_PATTERN = re.compile(r'[A-Za-z\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3]+')
 MARKDOWN_ESCAPE_CHARS = ('\\', '`', '*', '_', '~', '|', '<', '>', '[', ']', '(', ')')
+
+
+def _channel_upload_limit(channel: str) -> int | None:
+    """Estimate the guild limit, or return None when it cannot be verified."""
+    token = os.getenv('BOT_TOKEN')
+    if not token or not isinstance(channel, str) or not SNOWFLAKE_PATTERN.fullmatch(channel):
+        logging.warning('Discord upload limit lookup unavailable; using conservative fallback')
+        return None
+    try:
+        headers = {'Authorization': f'Bot {token}'}
+        response = requests.get(f'{DISCORD_API_BASE}/channels/{channel}', headers=headers, timeout=5)
+        response.raise_for_status()
+        guild_id = response.json().get('guild_id')
+        if not isinstance(guild_id, str) or not SNOWFLAKE_PATTERN.fullmatch(guild_id):
+            raise ValueError('Missing guild')
+        response = requests.get(f'{DISCORD_API_BASE}/guilds/{guild_id}', headers=headers, timeout=5)
+        response.raise_for_status()
+        tier = response.json().get('premium_tier')
+        if type(tier) is not int or tier not in (0, 1, 2, 3):
+            raise ValueError('Invalid tier')
+        return min({0: 20, 1: 20, 2: 50, 3: 100}[tier] * 1024 * 1024, MESSAGE_UPLOAD_BUDGET)
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        logging.warning('Discord upload limit lookup failed; using conservative fallback')
+        return None
 
 
 class ComponentType(IntEnum):
@@ -395,6 +423,7 @@ def send_card_post(
     post_message: Callable[..., Any] = post_components,
     download: Callable[[Any, BinaryIO, int], bool] | None = download_media_video,
     emoji: str = '',
+    oversize_link: Callable[[Any], str | None] | None = None,
 ) -> None:
     if platform is not None:
         config = get_platform_config(platform)
@@ -423,6 +452,7 @@ def send_card_post(
             download=download,
             stack=stack,
             emoji=emoji,
+            oversize_link=oversize_link,
         )
 
 
@@ -472,6 +502,7 @@ def _send_card_post(
     download: Callable[[Any, BinaryIO, int], bool] | None,
     stack: ExitStack,
     emoji: str,
+    oversize_link: Callable[[Any], str | None] | None,
 ) -> None:
     link = sanitize_link(post_link, host=link_host) if post_link is not None else None
     body = body or ''
@@ -500,6 +531,8 @@ def _send_card_post(
     first_card = True
     component_count = 0
     first_message_id: str | None = None
+    upload_limit: int | None = None
+    upload_limit_checked = False
 
     def send_message() -> None:
         nonlocal cards, files, total_bytes, component_count, first_message_id
@@ -568,28 +601,48 @@ def _send_card_post(
                     flush()
                 images.append(item)
         elif kind == 'video':
+            if not upload_limit_checked and download is not None:
+                upload_limit = _channel_upload_limit(channel)
+                upload_limit_checked = True
             file = stack.enter_context(tempfile.NamedTemporaryFile(mode='w+b')) if download else None
+            confirmed_unavailable = False
+            too_large = False
             try:
-                available = download(item, file, MAX_BYTES) if (download and file is not None) else False
+                available = download(item, file, upload_limit or DEFAULT_ATTACHMENT_LIMIT) if (download and file is not None) else False
+            except VideoTooLarge:
+                available = False
+                too_large = True
             except VideoUnavailable:
                 available = False
+                confirmed_unavailable = True
             size = 0
             if available and file is not None:
                 file.seek(0, os.SEEK_END)
                 size = file.tell()
-                available = size <= MAX_BYTES
+                available = size <= (upload_limit or DEFAULT_ATTACHMENT_LIMIT)
+                too_large = not available
+            # False can mean oversize or an indeterminate downloader failure. Never
+            # advance the cursor on that ambiguity when the guild limit is unknown.
+            if upload_limit is None and download is not None and not available and not confirmed_unavailable:
+                raise RuntimeError('Discord upload limit could not be verified; retry required')
             if not available or file is None:
                 if file:
                     file.close()
+                fallback = oversize_link(item) if too_large and oversize_link else None
+                if fallback:
+                    if len(images) == MAX_GALLERY_ITEMS:
+                        flush()
+                    images.append(fallback)
+                    continue
                 flush()
                 flush(notice=True)
                 continue
             if len(images) == MAX_GALLERY_ITEMS:
                 flush()
             pending_bytes = sum(os.fstat(f.fileno()).st_size for f in pending_files)
-            if len(files) + len(pending_files) >= MAX_FILES_PER_MESSAGE or total_bytes + pending_bytes + size > MAX_BYTES:
+            if len(files) + len(pending_files) >= MAX_FILES_PER_MESSAGE or total_bytes + pending_bytes + size > MESSAGE_UPLOAD_BUDGET:
                 flush()
-                if len(files) >= MAX_FILES_PER_MESSAGE or total_bytes + size > MAX_BYTES:
+                if len(files) >= MAX_FILES_PER_MESSAGE or total_bytes + size > MESSAGE_UPLOAD_BUDGET:
                     send_message()
             file.seek(0)
             images.append(file)
